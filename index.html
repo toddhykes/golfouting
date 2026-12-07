@@ -675,7 +675,7 @@
                         <label class="check">
                             <input type="checkbox" id="blowoutBonus">
                             <span>Blowout bonus
-                                <small>A match won before the 17th hole earns 0.05 extra points per stroke of difference.</small>
+                                <small>A match won before the 17th hole earns 0.05 extra points for each stroke the winners finished ahead. No bonus if the winners took more strokes.</small>
                             </span>
                         </label>
                     </div>
@@ -910,6 +910,7 @@
         // ── Realtime state ───────────────────────────────────────────────────────
         let realtimeChannel = null;
         let lastRealtimeUpdate = null; // suppress echo of our own saves
+        let eventSaveInflight = 0;     // our own event saves still going out
         let loadedEventName = null;    // name of the saved event currently loaded (null = brand-new event)
         let cellChannel = null;
         let activeRealtimeEventId = null;
@@ -935,7 +936,7 @@
                     filter: `id=eq.${eventId}`
                 }, async (payload) => {
                     // Ignore our own saves (within 3 seconds)
-                    if (lastRealtimeUpdate && Date.now() - lastRealtimeUpdate < 3000) return;
+                    if (eventSaveInflight > 0) return; // our own save is still going out
 
                     // Data is stored in the event_data column as a JSON string
                     const updatedBlob = payload.new?.event_data;
@@ -948,7 +949,19 @@
                         // Only take setup data (matches, teams). Scores live in the
                         // live_scores table and must never be replaced by the event copy,
                         // which can be stale.
+                        // Keep a scorer on the same match (same players) if matches were
+                        // added or removed on another phone
+                        const sigOf = m => m ? [...(m.team0Players || []), '|', ...(m.team1Players || [])].join(',') : null;
+                        const followRound = currentLiveRound, followMatch = currentLiveMatch;
+                        const followSig = (followRound !== null && followMatch !== null && event.rounds[followRound])
+                            ? sigOf(event.rounds[followRound].matches[followMatch]) : null;
                         if (incoming.rounds) event.rounds = incoming.rounds;
+                        if (followSig !== null && incoming.rounds) {
+                            const ms = (event.rounds[followRound] && event.rounds[followRound].matches) || [];
+                            const idx = ms.findIndex(m => sigOf(m) === followSig);
+                            if (idx >= 0) currentLiveMatch = idx;
+                            else { currentLiveMatch = null; currentLiveRound = null; }
+                        }
                         if (incoming.teams) event.teams = incoming.teams;
                         // Another phone locked or unlocked the event
                         event.locked = !!incoming.locked;
@@ -2937,24 +2950,32 @@
                 return result;
             }
 
-            // Get best ball scores per hole for each team
+            // Get best ball scores per hole for each team.
+            // A hole is counted once BOTH teams have a score for it. A hole that is
+            // still missing a score is skipped (not a stopping point), so scores entered
+            // for later holes still count everywhere — board, standings, points.
             let team0Up = 0;
-            let lastCompletedHole = 0;
+            let lastCompletedHole = 0;   // number of holes both teams have scores for
+            const incomplete = [];
+            result.missingHoles = [];
 
             for (let hole = 0; hole < 18; hole++) {
                 const team0HoleScores = team0Players
                     .map(p => p.scores[hole])
-                    .filter(s => s !== null);
+                    .filter(s => s !== null && s !== undefined);
                 const team1HoleScores = team1Players
                     .map(p => p.scores[hole])
-                    .filter(s => s !== null);
+                    .filter(s => s !== null && s !== undefined);
 
                 if (team0HoleScores.length === 0 || team1HoleScores.length === 0) {
-                    // Not all scores entered yet for this hole
-                    break;
+                    incomplete.push(hole + 1);
+                    continue;
                 }
 
-                lastCompletedHole = hole + 1;
+                // Holes skipped before this one are "missing" (entered out of order)
+                incomplete.forEach(h => result.missingHoles.push(h));
+                incomplete.length = 0;
+                lastCompletedHole++;
                 const team0BestScore = Math.min(...team0HoleScores);
                 const team1BestScore = Math.min(...team1HoleScores);
 
@@ -2964,8 +2985,8 @@
                     team0Up--;
                 }
 
-                // Check if match is over
-                const holesRemaining = 18 - (hole + 1);
+                // Check if match is over (missing holes still count as left to play)
+                const holesRemaining = 18 - lastCompletedHole;
                 if (Math.abs(team0Up) > holesRemaining) {
                     result.holeFinished = hole + 1;
                     result.margin = Math.abs(team0Up);
@@ -3258,10 +3279,58 @@
             
             syncEventTeamsFromRosters();
             saveCurrentEvent();
+            shiftSavedCellsAfterMatchRemoved(roundIndex, matchIndex);
             renderMatchups();
             renderScoring();
             renderLiveScoring();
             renderLiveScoreboardTab();
+        }
+
+        // Saved scores, kickouts and sombreros are stored per match number. When a
+        // match is removed, every later match moves up one number, so its saved data
+        // has to move with it — otherwise it stays attached to the old number and shows
+        // up on the wrong match. Everything goes out through the outbox (retried until
+        // it lands); slots left empty are cleared rather than deleted so every phone
+        // hears about it.
+        async function shiftSavedCellsAfterMatchRemoved(roundIndex, matchIndex) {
+            if (!supabaseClient || !isSupabaseEnabled || !event.id || String(event.id).startsWith('local_')) return;
+            const eid = event.id;
+            const inRound = r => r.event_id === eid && Number(r.round_idx) === roundIndex;
+            // Unsent changes on this phone move with their match too (right away, so a
+            // retry can't send them under the old match number)
+            writeOutbox(readOutbox()
+                .filter(r => !(inRound(r) && Number(r.match_idx) === matchIndex))
+                .map(r => (inRound(r) && Number(r.match_idx) > matchIndex) ? { ...r, match_idx: Number(r.match_idx) - 1 } : r));
+            let rows = null;
+            for (let attempt = 0; attempt < 4 && rows === null; attempt++) {
+                try {
+                    const { data, error } = await supabaseClient.from('live_scores').select('*').eq('event_id', eid);
+                    if (error) throw error;
+                    rows = (data || []).filter(r => inRound(r) && Number(r.match_idx) >= matchIndex);
+                } catch (e) {
+                    await new Promise(res => setTimeout(res, 2000 * (attempt + 1)));
+                }
+            }
+            if (rows === null) {
+                showToast('Match removed. Reconnect and remove again if scores look misplaced.', 'warning', 5000);
+                return;
+            }
+            const now = new Date().toISOString();
+            const pick = r => ({ event_id: eid, round_idx: roundIndex, match_idx: Number(r.match_idx), cell_type: r.cell_type,
+                                 cell_key: String(r.cell_key), hole: Number(r.hole), value: r.value, updated_at: now });
+            const next = new Map();
+            rows.filter(r => Number(r.match_idx) > matchIndex).forEach(r => {
+                const moved = pick({ ...r, match_idx: Number(r.match_idx) - 1 });
+                next.set(cellId(moved), moved);
+            });
+            rows.forEach(r => {
+                const old = pick(r);
+                if (!next.has(cellId(old))) next.set(cellId(old), { ...old, value: null });
+            });
+            const box = readOutbox();
+            const boxIds = new Set(box.map(cellId));
+            writeOutbox(box.concat([...next.values()].filter(r => !boxIds.has(cellId(r)))));
+            flushOutbox();
         }
 
 
@@ -3441,6 +3510,30 @@
             container.innerHTML = html;
         }
 
+        // How many strokes the match winner beat the loser by, counting each team's best
+        // score per hole up to the hole where the match ended. Returns 0 when the winner's
+        // strokes were not lower than the loser's — the blowout bonus only rewards a team
+        // that won the match AND took fewer strokes.
+        function blowoutStrokeMargin(roundIndex, matchIndex, result, throughHole) {
+            if (result !== 0 && result !== 1) return 0;
+            const match = event.rounds[roundIndex].matches[matchIndex];
+            const ls = (event.liveScores[roundIndex] || {})[matchIndex] || {};
+            const best = (players, h) => {
+                const v = players.map(p => Array.isArray(ls[p]) ? ls[p][h] : null).filter(x => x !== null && x !== undefined);
+                return v.length ? Math.min(...v) : null;
+            };
+            const last = Math.min(18, throughHole || 18);
+            let s0 = 0, s1 = 0;
+            for (let h = 0; h < last; h++) {
+                const a = best(match.team0Players, h), b = best(match.team1Players, h);
+                if (a === null || b === null) continue;
+                s0 += a; s1 += b;
+            }
+            const winner = result === 0 ? s0 : s1;
+            const loser = result === 0 ? s1 : s0;
+            return loser > winner ? loser - winner : 0;
+        }
+
         function calculateBlowoutBonus(roundIndex, matchIndex) {
             const match = event.rounds[roundIndex].matches[matchIndex];
             
@@ -3459,7 +3552,7 @@
                 const liveData = getLiveMatchData(roundIndex, matchIndex);
                 
                 if (liveData.hasScores && liveData.team0Total !== null && liveData.team1Total !== null) {
-                    const strokeDifference = Math.abs(liveData.team0Total - liveData.team1Total);
+                    const strokeDifference = blowoutStrokeMargin(roundIndex, matchIndex, match.result, match.holeFinished);
                     match.marginOfVictory = strokeDifference;
                     match.blowoutBonus = Math.round(strokeDifference * 0.05 * 100) / 100;
                 } else {
@@ -3534,8 +3627,8 @@
                             // For match play, margin is holes won, but we need stroke difference for bonus
                             // Calculate actual stroke difference from totals
                             if (liveData.team0Total !== null && liveData.team1Total !== null) {
-                                const strokeDiff = Math.abs(liveData.team0Total - liveData.team1Total);
-                                match.marginOfVictory = strokeDiff;
+                                // Only counts when the winner took fewer strokes (0 otherwise)
+                                match.marginOfVictory = blowoutStrokeMargin(roundIndex, matchIndex, match.result, match.holeFinished);
                             }
                             
                             // Calculate blowout bonus based on stroke difference
@@ -3879,49 +3972,25 @@
         //    ALTER PUBLICATION supabase_realtime ADD TABLE live_scores;
         // ════════════════════════════════════════════════════════════════════
 
-        let lastInteractionAt = Date.now();
+        // ── Score outbox ─────────────────────────────────────────────────────
+        // Every score, kickout and sombrero change goes into an outbox kept on the
+        // phone, then is sent to the server. If sending fails (no signal on the course,
+        // phone asleep, server hiccup) it stays in the outbox and is retried until it
+        // lands — even if the app is closed and reopened. While anything is waiting,
+        // a red "not saved yet" pill shows, so a change never just *looks* saved.
+        const OUTBOX_KEY = 'golfScoreOutbox';
+        const CELL_CONFLICT = 'event_id,round_idx,match_idx,cell_type,cell_key,hole';
+        let outboxFlushing = false, outboxAgain = false, outboxRetryTimer = null, outboxFailures = 0;
+
+        function cellId(r) { return [r.event_id, r.round_idx, r.match_idx, r.cell_type, r.cell_key, r.hole].join('|'); }
+        function readOutbox() { try { return JSON.parse(localStorage.getItem(OUTBOX_KEY) || '[]'); } catch (e) { return []; } }
+        function writeOutbox(rows) { try { localStorage.setItem(OUTBOX_KEY, JSON.stringify(rows)); } catch (e) {} updateSaveBadge(); }
+        function pendingCellIds() { return new Set(readOutbox().map(cellId)); }
 
         async function saveCell(cellType, cellKey, hole, value) {
             if (event && event.locked) return;
-            // If it's been a while since the last interaction, the local view may be
-            // stale (mobile backgrounding killed realtime). Reconnect + resync first,
-            // but DON'T block this specific write — per-cell writes only touch their own
-            // row so they're safe. The resync refreshes everything else around it.
-            const idleGap = Date.now() - lastInteractionAt;
-            lastInteractionAt = Date.now();
-            const pendingRow = {
-                round_idx: currentLiveRound, match_idx: currentLiveMatch,
-                cell_type: cellType, cell_key: String(cellKey), hole: hole,
-                value: (value === null || value === undefined) ? null : Number(value)
-            };
-            if (idleGap > 15000) {
-                reconnectRealtime();
-                await resyncFromServer('save-after-idle', true); // block + await before saving
-                // The resync pulled server data that doesn't include this change yet —
-                // re-apply it so the tap isn't visually reverted
-                applyCellToLiveScores(pendingRow);
-                if (cellType === 'sombrero_take') rebuildAllSombreroPointsFromTakes();
-                calculatePoints();
-                renderLiveScoring();
-                renderSombreros();
-            }
-            // If a blocking resync is in flight, wait for it to finish
-            let waited = 0;
-            while (resyncInFlight && waited < 5000) {
-                await new Promise(r => setTimeout(r, 100));
-                waited += 100;
-            }
-
-            // Persist locally first for instant feel
-            persistEventLocally();
-
-            if (!supabaseClient || !isSupabaseEnabled) return;
-            if (!event.id || String(event.id).startsWith('local_')) {
-                // No DB id yet — create the event row once, then cells can save
-                await saveCurrentEvent({ blobOnly: true });
-                if (!event.id || String(event.id).startsWith('local_')) return;
-            }
-
+            // Capture which match this belongs to right now, before anything async
+            // can move the scorer to a different match
             const row = {
                 event_id: event.id,
                 round_idx: currentLiveRound,
@@ -3933,17 +4002,106 @@
                 updated_at: new Date().toISOString()
             };
 
-            try {
-                lastRealtimeUpdate = Date.now(); // suppress our own realtime echo
-                const { error } = await supabaseClient
-                    .from('live_scores')
-                    .upsert(row, { onConflict: 'event_id,round_idx,match_idx,cell_type,cell_key,hole' });
-                if (error) throw error;
-                showSyncStatus('Saved ✓', 'green');
-            } catch(err) {
-                console.error('Cell save failed:', err);
-                showSyncStatus('Save failed', 'red');
+            // Persist locally first for instant feel
+            persistEventLocally();
+
+            if (!supabaseClient || !isSupabaseEnabled) return;
+            if (!event.id || String(event.id).startsWith('local_')) {
+                // No DB id yet — create the event row once, then cells can save
+                await saveCurrentEvent({ blobOnly: true });
+                if (!event.id || String(event.id).startsWith('local_')) return;
+                row.event_id = event.id;
             }
+
+            const box = readOutbox().filter(r => cellId(r) !== cellId(row));
+            box.push(row);
+            writeOutbox(box);
+            flushOutbox();
+        }
+
+        // Send everything in the outbox. Rows leave the outbox only once the server
+        // has confirmed them (and only if they weren't changed again meanwhile).
+        // Cells another phone changed while this phone still had its own change for
+        // them waiting to send. Once ours lands, re-read so both phones end up showing
+        // the same value right away instead of at the next 15s refresh.
+        const skippedWhilePending = new Set();
+        // Cells changed by live updates, numbered in arrival order. A refresh that was
+        // already on its way skips these so it can't put an older value back.
+        let liveSeq = 0;
+        const liveTouched = new Map();
+
+        async function flushOutbox() {
+            if (!supabaseClient || !isSupabaseEnabled) return;
+            if (outboxFlushing) { outboxAgain = true; return; }
+            const batch = readOutbox();
+            if (!batch.length) { outboxFailures = 0; updateSaveBadge(); return; }
+            outboxFlushing = true;
+            let failed = false;
+            let catchUp = outboxFailures > 0;   // back from failed saves (e.g. no signal): pull what we missed
+            try {
+                const groups = {};
+                batch.forEach(r => { (groups[r.event_id] = groups[r.event_id] || []).push(r); });
+                for (const eid of Object.keys(groups)) {
+                    const rows = groups[eid];
+                    let error = null;
+                    try {
+                        const res = await supabaseClient.from('live_scores').upsert(rows, { onConflict: CELL_CONFLICT });
+                        error = res && res.error;
+                    } catch (e) { error = e; }
+                    if (error && /locked/i.test(error.message || '')) {
+                        removeFromOutbox(rows);           // a locked event refuses changes for good
+                        continue;
+                    }
+                    if (error) { failed = true; console.error('Score save failed, will retry:', error); continue; }
+                    removeFromOutbox(rows);
+                    rows.forEach(r => { if (skippedWhilePending.delete(cellId(r))) catchUp = true; });
+                }
+            } finally {
+                outboxFlushing = false;
+                if (failed) {
+                    outboxFailures++;
+                    clearTimeout(outboxRetryTimer);
+                    const wait = [2000, 5000, 10000, 20000, 30000][Math.min(outboxFailures - 1, 4)];
+                    outboxRetryTimer = setTimeout(flushOutbox, wait);
+                } else if (!readOutbox().length) {
+                    if (outboxFailures > 0) showToast('All changes saved', 'success');
+                    outboxFailures = 0;
+                }
+                updateSaveBadge();
+                if (!failed && catchUp && typeof resyncFromServer === 'function') { lastResyncAt = 0; resyncFromServer('after-save'); }
+                if (outboxAgain) { outboxAgain = false; flushOutbox(); }
+            }
+        }
+
+        function removeFromOutbox(sent) {
+            const sentAt = new Map(sent.map(r => [cellId(r), r.updated_at]));
+            writeOutbox(readOutbox().filter(r => sentAt.get(cellId(r)) !== r.updated_at));
+        }
+
+        function updateSaveBadge() {
+            let el = document.getElementById('saveBadge');
+            const n = readOutbox().length;
+            if (!(n > 0 && outboxFailures > 0)) { if (el) el.remove(); return; }
+            if (!el) {
+                el = document.createElement('button');
+                el.id = 'saveBadge';
+                el.setAttribute('role', 'status');
+                el.style.cssText = 'position:fixed;left:50%;transform:translateX(-50%);top:calc(var(--banner-h, 0px) + 8px);' +
+                    'z-index:9500;border:0;background:#8E241C;color:#fff;font:600 14px system-ui,-apple-system,sans-serif;' +
+                    'padding:8px 16px;border-radius:999px;box-shadow:0 4px 14px rgba(0,0,0,.3);cursor:pointer;';
+                el.onclick = () => { clearTimeout(outboxRetryTimer); flushOutbox(); };
+                document.body.appendChild(el);
+            }
+            el.textContent = `${n} change${n === 1 ? '' : 's'} not saved yet. Retrying… tap to retry now`;
+        }
+
+        // Put this event's unsent changes back on top of whatever the server just sent
+        function applyOutboxToLiveScores() {
+            if (!event || !event.id) return false;
+            const mine = readOutbox().filter(r => String(r.event_id) === String(event.id));
+            mine.forEach(r => applyCellToLiveScores(r));
+            if (mine.some(r => r.cell_type === 'sombrero_take')) rebuildAllSombreroPointsFromTakes();
+            return mine.length > 0;
         }
 
         // Apply a single incoming cell (from realtime or initial load) into event.liveScores
@@ -4052,6 +4210,7 @@
                 if (error) throw error;
                 if (!data) return;
                 data.forEach(row => applyCellToLiveScores(row));
+                    applyOutboxToLiveScores();   // unsent local changes stay on top
                 // After loading sombrero takes, recalc the point arrays for each match
                 rebuildAllSombreroPointsFromTakes();
             } catch(err) {
@@ -4101,7 +4260,12 @@
                     table: 'live_scores',
                     filter: `event_id=eq.${eventId}`
                 }, (payload) => {
-                    if (lastRealtimeUpdate && Date.now() - lastRealtimeUpdate < 1500) return; // ignore our echo
+                    // Only skip a cell this phone has a newer, not-yet-saved change for.
+                    // (Echoes of our own saves are harmless; other phones' changes must
+                    // never be dropped just because we saved something a moment ago.)
+                    const changed = payload.new && payload.new.event_id ? payload.new : payload.old;
+                    if (changed && pendingCellIds().has(cellId(changed))) { skippedWhilePending.add(cellId(changed)); return; }
+                    if (changed) liveTouched.set(cellId(changed), ++liveSeq);
                     const row = payload.new && payload.new.event_id ? payload.new : payload.old;
                     if (!row) return;
                     if (payload.eventType === 'DELETE') row.value = null;
@@ -4115,7 +4279,18 @@
                     renderKickouts();
                     // silent update
                 })
-                .subscribe();
+                .subscribe((status) => {
+                    // A dropped live connection used to stay dead until the app was
+                    // reopened. Reconnect and catch up instead.
+                    if (status === 'CHANNEL_ERROR' || status === 'TIMED_OUT') {
+                        setTimeout(() => {
+                            if (activeRealtimeEventId === eventId) {
+                                subscribeToCellUpdates(eventId);
+                                resyncFromServer('channel-retry');
+                            }
+                        }, 3000);
+                    }
+                });
 
             // Start the safety-net poll (covers missed realtime events on mobile)
             startResyncPoll();
@@ -4144,6 +4319,7 @@
             if (blocking) { resyncInFlight = true; showResyncOverlay(); }
 
             try {
+                const seqAtStart = liveSeq;
                 const { data, error } = await supabaseClient
                     .from('live_scores')
                     .select('*')
@@ -4155,7 +4331,8 @@
                     // event blob (or entered before the per-cell system) which aren't in
                     // the live_scores table. Server cells win for any hole they cover.
                     if (!event.liveScores) event.liveScores = {};
-                    data.forEach(row => applyCellToLiveScores(row));
+                    data.forEach(row => { if (!((liveTouched.get(cellId(row)) || 0) > seqAtStart)) applyCellToLiveScores(row); });
+                    applyOutboxToLiveScores();   // unsent local changes stay on top
                     rebuildAllSombreroPointsFromTakes();
 
                     calculatePoints();
@@ -4186,8 +4363,17 @@
                 if (document.visibilityState === 'visible') {
                     resyncFromServer('poll');
                 }
-            }, 20000);
+            }, 15000);
         }
+
+        // Keep trying to deliver unsent changes: on load, every 15s, and when the
+        // phone comes back online or the app comes back to the front
+        setTimeout(flushOutbox, 1500);
+        setInterval(() => { if (readOutbox().length) flushOutbox(); }, 15000);
+        window.addEventListener('online', () => flushOutbox());
+        document.addEventListener('visibilitychange', () => {
+            if (document.visibilityState === 'visible') flushOutbox();
+        });
 
         // ── Wake-up handlers: re-sync + reconnect when returning to the app ──
         document.addEventListener('visibilitychange', () => {
@@ -4264,7 +4450,9 @@
             // Also save to Supabase if enabled
             if (isSupabaseEnabled) {
                 lastRealtimeUpdate = Date.now(); // suppress echo of our own save
-                await saveEventToSupabase(eventToSave, opts);
+                eventSaveInflight++;
+                try { await saveEventToSupabase(eventToSave, opts); }
+                finally { eventSaveInflight--; }
                 refreshEventsList();
             }
         }
@@ -5562,16 +5750,18 @@
             const r = calculateMatchPlayResult(liveData);
             const played = r.holeFinished || 0;
             const left = 18 - played;
+            const miss = (!r.isComplete && r.missingHoles && r.missingHoles.length)
+                ? `, missing hole${r.missingHoles.length === 1 ? '' : 's'} ${r.missingHoles.join(', ')}` : '';
             if (r.margin === 0) {
                 return played >= 18
                     ? { cls: 'square final', main: 'Halved', sub: 'Final', ahead: null }
-                    : { cls: 'square', main: 'AS', sub: `thru ${played}`, ahead: null };
+                    : { cls: 'square', main: 'AS', sub: `thru ${played}${miss}`, ahead: null };
             }
             const lead = r.result === 0 ? 0 : 1;
             if (r.margin > left) {
                 return { cls: `lead-t${lead} final`, main: left === 0 ? `${r.margin} UP` : `${r.margin}&amp;${left}`, sub: 'Final', ahead: lead };
             }
-            return { cls: `lead-t${lead}`, main: `${r.margin} UP`, sub: `thru ${played}`, ahead: lead };
+            return { cls: `lead-t${lead}`, main: `${r.margin} UP`, sub: `thru ${played}${miss}`, ahead: lead };
         }
 
         function renderLiveScoreboard() {
