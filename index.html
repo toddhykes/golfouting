@@ -3522,9 +3522,11 @@
                 const v = players.map(p => Array.isArray(ls[p]) ? ls[p][h] : null).filter(x => x !== null && x !== undefined);
                 return v.length ? Math.min(...v) : null;
             };
-            const last = Math.min(18, throughHole || 18);
+            // Stroke difference uses every hole entered (the full round's totals, the
+            // same numbers shown on the scorecards) — not just the holes up to where
+            // the match was decided.
             let s0 = 0, s1 = 0;
-            for (let h = 0; h < last; h++) {
+            for (let h = 0; h < 18; h++) {
                 const a = best(match.team0Players, h), b = best(match.team1Players, h);
                 if (a === null || b === null) continue;
                 s0 += a; s1 += b;
