@@ -959,7 +959,7 @@
                         if (followSig !== null && incoming.rounds) {
                             const ms = (event.rounds[followRound] && event.rounds[followRound].matches) || [];
                             const idx = ms.findIndex(m => sigOf(m) === followSig);
-                            if (idx >= 0) currentLiveMatch = idx;
+                            if (idx >= 0) { currentLiveMatch = idx; initLiveScores(followRound, idx); }
                             else { currentLiveMatch = null; currentLiveRound = null; }
                         }
                         if (incoming.teams) event.teams = incoming.teams;
@@ -3047,8 +3047,9 @@
             // Tear down realtime subscription from any previous event so its
             // cell updates don't bleed into the newly loaded event
             if (cellChannel && supabaseClient) {
-                try { supabaseClient.removeChannel(cellChannel); } catch(e) {}
+                const old = cellChannel;
                 cellChannel = null;
+                try { supabaseClient.removeChannel(old); } catch(e) {}
             }
             if (realtimeChannel && supabaseClient) {
                 try { supabaseClient.removeChannel(realtimeChannel); } catch(e) {}
@@ -3980,7 +3981,37 @@
         // phone asleep, server hiccup) it stays in the outbox and is retried until it
         // lands — even if the app is closed and reopened. While anything is waiting,
         // a red "not saved yet" pill shows, so a change never just *looks* saved.
-        const OUTBOX_KEY = 'golfScoreOutbox';
+        // Each tab (or app window) keeps its OWN list of unsent changes. Tabs used to
+        // share one list, so a second tab treated the first tab's unsent changes as its
+        // own and stopped showing live updates for those holes. A list left behind by a
+        // closed tab is picked up by any open tab and sent.
+        const OUTBOX_PREFIX = 'golfScoreOutbox:';
+        const OUTBOX_BEAT_PREFIX = 'golfOutboxBeat:';
+        const OUTBOX_TAB_ID = Date.now().toString(36) + Math.random().toString(36).slice(2, 8);
+        const OUTBOX_KEY = OUTBOX_PREFIX + OUTBOX_TAB_ID;
+        function outboxHeartbeat() { try { localStorage.setItem(OUTBOX_BEAT_PREFIX + OUTBOX_TAB_ID, String(Date.now())); } catch (e) {} }
+        function adoptOrphanOutboxes() {
+            let adopted = [];
+            try {
+                for (let i = localStorage.length - 1; i >= 0; i--) {
+                    const k = localStorage.key(i);
+                    if (!k || k === OUTBOX_KEY) continue;
+                    const legacy = k === 'golfScoreOutbox';
+                    if (!legacy && !k.startsWith(OUTBOX_PREFIX)) continue;
+                    const id = legacy ? '' : k.slice(OUTBOX_PREFIX.length);
+                    const beat = Number(localStorage.getItem(OUTBOX_BEAT_PREFIX + id) || 0);
+                    if (!legacy && Date.now() - beat < 12000) continue;      // that tab is still open
+                    try { adopted = adopted.concat(JSON.parse(localStorage.getItem(k) || '[]')); } catch (e) {}
+                    localStorage.removeItem(k);
+                    if (id) localStorage.removeItem(OUTBOX_BEAT_PREFIX + id);
+                }
+            } catch (e) {}
+            if (!adopted.length) return;
+            const mine = new Map(readOutbox().map(r => [cellId(r), r]));
+            adopted.forEach(r => { const cur = mine.get(cellId(r)); if (!cur || (r.updated_at || '') > (cur.updated_at || '')) mine.set(cellId(r), r); });
+            writeOutbox([...mine.values()]);
+            flushOutbox();
+        }
         const CELL_CONFLICT = 'event_id,round_idx,match_idx,cell_type,cell_key,hole';
         let outboxFlushing = false, outboxAgain = false, outboxRetryTimer = null, outboxFailures = 0;
 
@@ -4018,7 +4049,28 @@
             const box = readOutbox().filter(r => cellId(r) !== cellId(row));
             box.push(row);
             writeOutbox(box);
-            flushOutbox();
+            scheduleFlush();
+        }
+
+        // Rapid taps are grouped: one save at most every quarter second carries every
+        // change made in that time (and only the latest value of each hole). Fewer
+        // messages keeps the event under Supabase's messages-per-second limit, which
+        // otherwise disconnects every phone's live updates.
+        let flushTimer = null;
+        function scheduleFlush() {
+            if (flushTimer) return;
+            flushTimer = setTimeout(() => { flushTimer = null; flushOutbox(); }, 250);
+        }
+
+        // A request that never answers (it happens on cell networks) must not stop
+        // every later save from going out. Give up after 10s and retry.
+        const SAVE_TIMEOUT_MS = 10000;
+        function withTimeout(promise, ms, what) {
+            let t;
+            return Promise.race([
+                promise,
+                new Promise((_, rej) => { t = setTimeout(() => rej(new Error(`${what} timed out`)), ms); })
+            ]).finally(() => clearTimeout(t));
         }
 
         // Send everything in the outbox. Rows leave the outbox only once the server
@@ -4047,7 +4099,9 @@
                     const rows = groups[eid];
                     let error = null;
                     try {
-                        const res = await supabaseClient.from('live_scores').upsert(rows, { onConflict: CELL_CONFLICT });
+                        const res = await withTimeout(
+                            supabaseClient.from('live_scores').upsert(rows, { onConflict: CELL_CONFLICT }),
+                            SAVE_TIMEOUT_MS, 'Score save');
                         error = res && res.error;
                     } catch (e) { error = e; }
                     if (error && /locked/i.test(error.message || '')) {
@@ -4243,18 +4297,23 @@
         }
 
         // Subscribe to per-cell realtime updates for an event
-        function subscribeToCellUpdates(eventId) {
+        function subscribeToCellUpdates(eventId, isReplacement = false) {
             if (!supabaseClient || !eventId) return;
 
             // Tear down any prior channel first
             if (cellChannel) {
-                try { supabaseClient.removeChannel(cellChannel); } catch(e) {}
-                cellChannel = null;
+                const old = cellChannel;
+                cellChannel = null;      // first, so the old channel's "closed" is ignored
+                try { supabaseClient.removeChannel(old); } catch(e) {}
             }
 
             activeRealtimeEventId = eventId;
 
-            cellChannel = supabaseClient
+            // A replacement channel catches up as soon as it connects (changes sent while
+            // there was no live connection are gone). The first one doesn't need to: the
+            // event's scores were just loaded.
+            let myChannel = null, joinedBefore = isReplacement, healthy = true;
+            myChannel = cellChannel = supabaseClient
                 .channel(`cells-${eventId}`)
                 .on('postgres_changes', {
                     event: '*',
@@ -4273,30 +4332,51 @@
                     if (payload.eventType === 'DELETE') row.value = null;
                     applyCellToLiveScores(row);
                     if (row.cell_type === 'sombrero_take') rebuildAllSombreroPointsFromTakes();
-                    calculatePoints();
-                    renderLiveScoring();
-                    renderLiveScoreboardTab();
-                    renderStandings();
-                    renderSombreros();
-                    renderKickouts();
-                    // silent update
+                    scheduleLiveRender();
                 })
                 .subscribe((status) => {
-                    // A dropped live connection used to stay dead until the app was
-                    // reopened. Reconnect and catch up instead.
-                    if (status === 'CHANNEL_ERROR' || status === 'TIMED_OUT') {
+                    if (cellChannel !== myChannel) return;      // an old channel we replaced
+                    // Supabase reconnects on its own after a drop (for example when the
+                    // event sends too many messages per second), but anything sent while
+                    // it was down is gone. Catch up every time it reconnects.
+                    if (status === 'SUBSCRIBED') {
+                        healthy = true;
+                        if (joinedBefore) { lastResyncAt = 0; resyncFromServer('rejoined'); }
+                        joinedBefore = true;
+                        return;
+                    }
+                    // Dropped. Give Supabase a few seconds to reconnect this channel by
+                    // itself; if it hasn't, replace it.
+                    if (status === 'CHANNEL_ERROR' || status === 'TIMED_OUT' || status === 'CLOSED') {
+                        if (!healthy) return;               // already waiting on this drop
+                        healthy = false;
                         setTimeout(() => {
-                            if (activeRealtimeEventId === eventId) {
-                                subscribeToCellUpdates(eventId);
-                                resyncFromServer('channel-retry');
+                            if (activeRealtimeEventId === eventId && cellChannel === myChannel && !healthy) {
+                                subscribeToCellUpdates(eventId, true);
                             }
-                        }, 3000);
+                        }, 4000);
                     }
                 });
 
             // Start the safety-net poll (covers missed realtime events on mobile)
             startResyncPoll();
             return cellChannel;
+        }
+
+        // Incoming live changes arrive in bursts when someone taps quickly. Redraw once
+        // per burst instead of once per change, so slower phones keep up.
+        let liveRenderTimer = null;
+        function scheduleLiveRender() {
+            if (liveRenderTimer) return;
+            liveRenderTimer = setTimeout(() => {
+                liveRenderTimer = null;
+                calculatePoints();
+                renderLiveScoring();
+                renderLiveScoreboardTab();
+                renderStandings();
+                renderSombreros();
+                renderKickouts();
+            }, 120);
         }
 
         function showResyncOverlay() {
@@ -4322,10 +4402,10 @@
 
             try {
                 const seqAtStart = liveSeq;
-                const { data, error } = await supabaseClient
+                const { data, error } = await withTimeout(supabaseClient
                     .from('live_scores')
                     .select('*')
-                    .eq('event_id', activeRealtimeEventId);
+                    .eq('event_id', activeRealtimeEventId), SAVE_TIMEOUT_MS, 'Refresh');
                 if (error) throw error;
                 if (data) {
                     // Overlay server cells on top of existing data.
@@ -4354,7 +4434,7 @@
         // Reconnect realtime channel (the old one is usually dead after backgrounding)
         function reconnectRealtime() {
             if (!supabaseClient || !activeRealtimeEventId) return;
-            subscribeToCellUpdates(activeRealtimeEventId);
+            subscribeToCellUpdates(activeRealtimeEventId, true);   // catches up once connected
             subscribeToRealtimeUpdates(activeRealtimeEventId); // setup changes socket dies too
         }
 
@@ -4372,6 +4452,14 @@
         // phone comes back online or the app comes back to the front
         setTimeout(flushOutbox, 1500);
         setInterval(() => { if (readOutbox().length) flushOutbox(); }, 15000);
+        outboxHeartbeat();
+        setInterval(outboxHeartbeat, 4000);
+        // Closing or reloading the page marks its list as left behind right away, so a
+        // reload (or any other open tab) sends those changes without waiting
+        window.addEventListener('pagehide', () => { try { localStorage.removeItem(OUTBOX_BEAT_PREFIX + OUTBOX_TAB_ID); } catch (e) {} });
+        window.addEventListener('pageshow', outboxHeartbeat);
+        setTimeout(adoptOrphanOutboxes, 800);
+        setInterval(adoptOrphanOutboxes, 10000);
         window.addEventListener('online', () => flushOutbox());
         document.addEventListener('visibilitychange', () => {
             if (document.visibilityState === 'visible') flushOutbox();

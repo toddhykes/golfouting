@@ -30,7 +30,7 @@ python3 test_concurrency.py fairway.html --only same_cell_conflict,lost_signal
 python3 test_concurrency.py fairway.html --seed 42      # different random timings
 ```
 
-A full run takes about 4 minutes per app. A test passes only when all of these hold:
+A full run takes about 7 minutes per app. A test passes only when all of these hold:
 
 - Every phone shows exactly what the server has: the same scores, kickouts, sombreros, team points and Board text.
 - No phone has unsent changes left.
@@ -55,6 +55,10 @@ A full run takes about 4 minutes per app. A test passes only when all of these h
 | prep_same_time | two people edit Prep at the same moment |
 | delete_match_mid_round | a match is removed while later matches have scores and a scorer is mid-match |
 | lock_while_scoring | (Fairway only) the event is locked while another phone is scoring |
+| rapid_fire | one phone changes scores as fast as a person can while 4 others watch, with the Supabase Free plan limit of 100 messages a second |
+| rapid_tabs | the same, in one browser tab while a second tab and a phone watch |
+| rapid_hang | rapid scoring when one save request hangs and never answers |
+| closed_tab_handoff | a tab with unsent changes is closed, and another open tab sends them |
 
 ## Writing a new scenario
 
@@ -64,5 +68,8 @@ Add a function to `test_concurrency.py` and decorate it with `@scenario("...")`.
 - `await h.phone('Name', eid)` opens the app on a new phone with that event loaded.
 - `await p.tap_team(round, match, team, hole, score)` scores the way the Score tab does.
 - `await p.js("() => ...")` runs any app code on that phone.
+- `await h.phone('Tab 2', eid, tab_of=p)` opens a second tab in the same browser as `p`.
+- `h.server.rate_limit = 100` turns on Supabase's messages-per-second limit. Going over it drops every phone's live connection, and Supabase reconnects them 1–3 s later.
+- `p.hang_writes = N` makes that phone's next N saves hang and never answer.
 - `await p.set_offline(True/False)`, `await p.kill_realtime('silent'|'error')`, `p.restore_realtime()`, `await p.background(True/False)` and `p.lose_responses = N` break things on that phone.
 - `await h.wait_converged(phones, eid, timeout)` returns the seconds until every phone matches the server, or `None`.

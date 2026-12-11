@@ -84,21 +84,32 @@ class Device:
         self.rt = 'ok'               # ok | silent (drops pushes, no error) | error
         self.lose_responses = 0      # next N writes land on the server but the phone never hears back
         self.subs = {}               # chanId -> {handlers}
+        self.kicked = {}             # channels the server dropped for too many messages (auto-rejoin)
+        self.removed = set()         # channels the app itself removed
+        self.hang_writes = 0         # next N saves never get an answer (request hangs)
         self.errors = []
         self.ctx = self.page = None
 
-    async def start(self, app_path):
-        self.ctx = await self.h.browser.new_context(viewport={'width': 390, 'height': 844})
-        await self.ctx.route('**/*', lambda r: r.continue_() if r.request.url.startswith('file:') else r.abort())
-        await self.ctx.add_init_script(CLIENT_JS)
-        await self.ctx.expose_binding('__rpc', lambda src, req: self.h.server.rpc(self, req))
-        await self.ctx.expose_binding('__subscribe', lambda src, info: self.h.server.subscribe(self, info))
-        await self.ctx.expose_binding('__unsubscribe', lambda src, cid: self.subs.pop(cid, None))
+    async def start(self, app_path, tab_of=None):
+        if tab_of:                   # another tab in the same browser: shared storage
+            self.ctx = tab_of.ctx
+        else:
+            self.ctx = await self.h.browser.new_context(viewport={'width': 390, 'height': 844})
+            await self.ctx.route('**/*', lambda r: r.continue_() if r.request.url.startswith('file:') else r.abort())
+            await self.ctx.add_init_script(CLIENT_JS)
+            h = self.h
+            await self.ctx.expose_binding('__rpc', lambda src, req: h.server.rpc(h.dev_of(src['page']), req))
+            await self.ctx.expose_binding('__subscribe', lambda src, info: h.server.subscribe(h.dev_of(src['page']), info))
+            await self.ctx.expose_binding('__unsubscribe', lambda src, cid: h.dev_of(src['page']).unsubscribe(cid))
         self.page = await self.ctx.new_page()
-        self.page.on('pageerror', lambda e: self.errors.append(str(e)))
+        self.h.pages[self.page] = self
+        self.page.on('pageerror', lambda e: self.errors.append(str(e) + ' @ ' + ((getattr(e, 'stack', '') or '').split(chr(10))[1:3].__str__())))
         self.page.on('dialog', lambda d: asyncio.ensure_future(d.dismiss()))
         await self.page.goto('file://' + app_path)
         await self.page.wait_for_timeout(700)
+
+    def unsubscribe(self, cid):
+        self.removed.add(cid); self.subs.pop(cid, None); self.kicked.pop(cid, None)
 
     async def open_event(self, event_id):
         await self.page.evaluate("async (id) => { showCustomModal = async () => true; await loadSavedEvent(id); }", event_id)
@@ -113,6 +124,10 @@ class Device:
 
     async def state(self):
         return await self.js(STATE_JS)
+
+    async def tap_random(self, rng, r=0, m=0, holes=6):
+        self.taps = getattr(self, 'taps', 0) + 1
+        await self.tap_team(r, m, rng.randint(0, 1), rng.randint(1, holes), rng.choice([3, 4, 5, 6, 7]))
 
     async def set_offline(self, off):
         self.offline = off
@@ -151,6 +166,10 @@ class Server:
         self.devices = []
         self.newer_wins = False      # simulates the optional "newest entry wins" SQL
         self.writes = 0
+        self.rate_limit = None       # project messages/second (Supabase Free plan: 100)
+        self.sent = []               # delivery times, for the rate limit
+        self.overloads = 0
+        self.messages = 0            # live messages delivered to phones
 
     # ---- network model ----
     def delay(self):
@@ -164,6 +183,9 @@ class Server:
         if dev.offline:
             return {'data': None, 'error': {'message': 'TypeError: Failed to fetch'}}
         is_write = any(c[0] in ('upsert', 'insert', 'update', 'delete') for c in req['calls'])
+        if is_write and dev.hang_writes > 0:
+            dev.hang_writes -= 1
+            await asyncio.Event().wait()             # never answers
         res = self.apply(req)
         await asyncio.sleep(self.delay())
         if dev.offline:
@@ -215,10 +237,40 @@ class Server:
             wait = at - loop.time()
             if wait > 0: await asyncio.sleep(wait)
             if dev.rt != 'ok' or dev.offline: continue     # lost while the connection is down
+            if not any(hd['id'] == sub_id for ch in dev.subs.values() for hd in ch['handlers']):
+                continue                                  # that channel is closed: message lost
+            if self.rate_limit:
+                now = loop.time()
+                self.sent = [t for t in self.sent if now - t < 1.0] + [now]
+                if len(self.sent) > self.rate_limit:
+                    await self.overload()
+                    continue
+            self.messages += 1
             try:
                 await dev.page.evaluate("([i, p]) => window.__rt && window.__rt(i, p)", [sub_id, payload])
             except Exception:
                 pass
+
+    async def overload(self):
+        # Supabase: "channels that exceed the average are closed with Too many messages
+        # per second, which supabase-js recovers from by rejoining". Messages sent while
+        # a channel is closed are lost.
+        self.overloads += 1
+        self.sent = []
+        for dev in self.devices:
+            for cid, info in list(dev.subs.items()):
+                dev.subs.pop(cid, None); dev.kicked[cid] = info
+                try: await dev.page.evaluate("(c) => __rtStatus(c, 'CHANNEL_ERROR')", cid)
+                except Exception: pass
+                asyncio.ensure_future(self._rejoin(dev, cid))
+
+    async def _rejoin(self, dev, cid):
+        await asyncio.sleep(self.rng.uniform(1.0, 3.0))
+        info = dev.kicked.pop(cid, None)
+        if info is None or cid in dev.removed: return
+        dev.subs[cid] = info
+        try: await dev.page.evaluate("(c) => __rtStatus(c, 'SUBSCRIBED')", cid)
+        except Exception: pass
 
     # ---- tables ----
     def apply(self, req):
@@ -308,11 +360,15 @@ class Harness:
         self.rng = random.Random(seed)
         self.server = Server(self.rng, net)
         self.devices = []
+        self.pages = {}
 
-    async def phone(self, name, event_id=None):
+    def dev_of(self, page):
+        return self.pages[page]
+
+    async def phone(self, name, event_id=None, tab_of=None):
         d = Device(name, self)
         self.server.devices.append(d)
-        await d.start(self.app)
+        await d.start(self.app, tab_of)
         if event_id: await d.open_event(event_id)
         self.devices.append(d)
         return d
@@ -320,6 +376,8 @@ class Harness:
     async def close(self):
         for d in self.devices:
             if hasattr(d, 'rt_task'): d.rt_task.cancel()
+            try: await d.page.close()
+            except Exception: pass
             try: await d.ctx.close()
             except Exception: pass
 

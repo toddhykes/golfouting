@@ -262,6 +262,90 @@ async def lock_while_scoring(h):
     return ok, "all phones locked; scorer's later tap was refused" if ok else f"locked on phones: {locked}; score changed after lock: {before != after}"
 
 
+async def _rapid(h, tapper, watchers, eid, seconds, pause_check=True, catch_up=3.0):
+    """Tap as fast as a person can (about 8-12 changes a second) on a few holes,
+    with a short pause in the middle: by then every screen must have caught up."""
+    allp = [tapper] + watchers
+    mid = None
+    t_end = time.time() + seconds
+    half = time.time() + seconds / 2
+    paused = False
+    while time.time() < t_end:
+        if pause_check and not paused and time.time() > half:
+            paused = True
+            mid = await h.wait_converged(allp, eid, catch_up)
+        await tapper.tap_random(h.rng)
+        await h.think(0.05, 0.12)
+    end = await h.wait_converged(allp, eid, 20)
+    return mid, end
+
+def _rapid_msg(h, mid, end, extra='', catch_up=3.0, taps=None):
+    over = f"; Supabase message limit hit {h.server.overloads}x" if h.server.overloads else ''
+    extra += f"; {h.server.messages} live messages" + (f" for {taps} taps" if taps else '')
+    if mid is None or end is None:
+        bits = []
+        if mid is None: bits.append(f"mid-way pause: other screens still behind after {catch_up:g}s")
+        if end is None: bits.append("end: still out of sync 20s after the last tap")
+        elif end > 3: bits.append(f"end: caught up only after {end}s")
+        return False, '; '.join(bits) + over + extra
+    ok = end <= catch_up
+    return ok, f"caught up {mid}s into the mid-way pause and {end}s after the last tap{over}{extra}"
+
+
+@scenario("Rapid-fire score changes on one phone while 4 others watch (Free plan message limit)")
+async def rapid_fire(h):
+    h.server.rate_limit = 100
+    eid = h.seed_event(n_matches=1)
+    phones = [await h.phone(f'Phone {i+1}', eid) for i in range(5)]
+    mid, end = await _rapid(h, phones[0], phones[1:], eid, 14, catch_up=8.0)
+    return _rapid_msg(h, mid, end, catch_up=8.0, taps=phones[0].taps)
+
+
+@scenario("Rapid-fire score changes in one browser tab while another tab and a phone watch")
+async def rapid_tabs(h):
+    eid = h.seed_event(n_matches=1)
+    a = await h.phone('Tab 1', eid)
+    b = await h.phone('Tab 2', eid, tab_of=a)
+    c = await h.phone('Phone', eid)
+    mid, end = await _rapid(h, a, [b, c], eid, 12, catch_up=6.0)
+    return _rapid_msg(h, mid, end, catch_up=6.0)
+
+
+@scenario("Rapid-fire scoring when one save request hangs and never answers")
+async def rapid_hang(h):
+    eid = h.seed_event(n_matches=1)
+    a, b = [await h.phone(n, eid) for n in ('Tapper', 'Watcher')]
+    for _ in range(4):
+        await a.tap_random(h.rng); await h.think(0.05, 0.12)
+    a.hang_writes = 1
+    mid, end = await _rapid(h, a, [b], eid, 8, pause_check=False)
+    pend = (await a.state())['pending']
+    ok = end is not None and end <= 15
+    return ok, (f"later saves still went through; caught up {end}s after the last tap" if ok
+                else f"saving stopped: {pend} changes stuck on the tapping phone 20s after the last tap")
+
+
+@scenario("A tab with unsent changes is closed; another open tab sends them")
+async def closed_tab_handoff(h):
+    eid = h.seed_event(n_matches=1)
+    a = await h.phone('Tab 1', eid)
+    b = await h.phone('Tab 2', eid, tab_of=a)
+    a.offline = True                                 # this tab's requests fail
+    await a.tap_team(0, 0, 0, 5, 3); await a.tap_team(0, 0, 1, 5, 6)
+    await asyncio.sleep(1.5)
+    pend = (await a.state())['pending']
+    await a.page.close()                             # closed before it could send
+    h.devices.remove(a); h.server.devices.remove(a)
+    t0 = time.time()
+    while time.time() - t0 < 35 and h.server.expected_cells(eid).get('0|0|score|A1|5') != 3:
+        await asyncio.sleep(0.5)
+    sent = h.server.expected_cells(eid).get('0|0|score|A1|5') == 3 and h.server.expected_cells(eid).get('0|0|score|B1|5') == 6
+    t = await h.wait_converged([b], eid, 5) if sent else None
+    ok = pend == 4 and sent and t is not None
+    return ok, (f"the other tab sent them {time.time()-t0:.0f}s after the first tab closed" if ok
+                else f"unsent before closing: {pend}; sent by the other tab: {sent}")
+
+
 async def main():
     ap = argparse.ArgumentParser()
     ap.add_argument('apps', nargs='+'); ap.add_argument('--only'); ap.add_argument('--seed', type=int, default=7)
